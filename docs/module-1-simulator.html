@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fleet dispatch simulator</title>
+<meta name="claude:search" content="Interactive ROS 2 and Open-RMF lesson: a 3D warehouse where three mobile robots bid for delivery and patrol tasks. Queue tasks, change robot battery levels, drop obstacles, switch assignment policy, and watch the dispatcher, fleet adapter and simulated topic log. Includes a timed challenge. Also known as a robot fleet management simulator or AMR dispatch dashboard.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Rack-blue steel, beam orange, painted concrete. */
+:root{color-scheme:light dark;
+--bg:light-dark(#dedfda,#14181b);--panel:light-dark(#ffffff,#1e2428);--sunk:light-dark(#f0f0ec,#161b1e);
+--ink:light-dark(#16202a,#eceeea);--soft:light-dark(#4d5963,#a9b3b8);--line:light-dark(#cfd1ca,#343c41);
+--steel:light-dark(#12487f,#12487f);--steelink:light-dark(#12487f,#8fc0f2);--beam:light-dark(#d94f0c,#ff7a35);
+--idle:light-dark(#5b6770,#a5b0b6);--moving:light-dark(#1264b8,#6db3ff);--charging:light-dark(#1b7a3d,#5fd58a);--waiting:light-dark(#9a5b00,#ffc04d);--offline:light-dark(#b3201b,#ff7f78)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Barlow,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+:focus-visible{outline:3px solid var(--beam);outline-offset:2px}
+input[type=range]{accent-color:var(--steelink);width:100%;height:32px;margin:0;cursor:pointer}
+input[type=range]:disabled{opacity:.4;cursor:not-allowed}
+.mono{font-family:"JetBrains Mono",ui-monospace,Menlo,monospace}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.0.17/dist/index.global.js"></script>
+<style type="text/tailwindcss">
+@import "tailwindcss";
+@theme inline{
+--color-page:var(--bg);--color-panel:var(--panel);--color-sunk:var(--sunk);--color-ink:var(--ink);--color-soft:var(--soft);--color-line:var(--line);
+--color-steel:var(--steel);--color-steelink:var(--steelink);--color-beam:var(--beam);
+--color-idle:var(--idle);--color-moving:var(--moving);--color-charging:var(--charging);--color-waiting:var(--waiting);--color-offline:var(--offline);
+--font-sans:Barlow,"Segoe UI",system-ui,sans-serif}
+@layer base{*{min-width:0}}
+@layer components{
+.btn{@apply inline-flex items-center justify-center gap-2 min-h-11 px-3 rounded-md font-semibold text-[15px] leading-tight border border-line bg-panel text-ink cursor-pointer transition-colors hover:border-steelink disabled:opacity-45 disabled:cursor-not-allowed}
+.btn-main{@apply bg-steel text-white border-steel hover:bg-[#0d3866]}
+.btn-on{@apply bg-ink text-panel border-ink}
+.card{@apply bg-panel rounded-lg p-4 sm:p-5}
+.glass{@apply inline-flex items-center justify-center gap-1.5 min-h-11 min-w-11 px-3 rounded-md font-semibold text-[14px] text-white bg-[#10181ed9] cursor-pointer hover:bg-[#12487f] disabled:opacity-40}
+.glass-on{@apply bg-white! text-[#16202a]! hover:bg-white!}
+}
+</style>
+</head>
+<body>
+<div id="root">
+  <header style="background:#12487f;color:#fff;padding:18px max(4vw,16px)">
+    <h1 style="margin:0;font-size:32px;line-height:1.05">Fleet dispatch simulator</h1>
+    <p style="margin:6px 0 0">Module 1: fleet architecture and task dispatching</p>
+  </header>
+  <p id="boot" style="padding:24px max(4vw,16px)">Opening the warehouse…</p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script>window.react = window.React; /* lucide-react's UMD build looks for a lowercase global */</script>
+<script src="https://cdn.jsdelivr.net/npm/lucide-react@0.460.0/dist/umd/lucide-react.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/htm@3.1.1/dist/htm.umd.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+
+<script id="sim-code">
+/* ============================================================
+   1. SIMULATION. No DOM in here: a dispatcher, one fleet adapter
+      and three robots on a 24 x 13 m map (1 cell = 1 m, origin at
+      the bottom-left, x right, y up, like a ROS map frame).
+   ============================================================ */
+const W = 24, H = 13;
+const key = (x, y) => y * W + x;
+const RACKS = [[5,2,6,1],[13,2,6,1],[5,5,6,2],[13,5,6,2],[5,9,6,1],[13,9,6,1]].map(([x,y,w,d]) => ({x,y,w,d}));
+const BAYS = { A: [[2,3],[2,6],[2,9]], B: [[21,3],[21,6],[21,9]] };   // bay i belongs to robot i
+const CHARGERS = [[8,12],[12,12],[16,12]];
+const ZONES = { A: 'Dock A', B: 'Packing B' };
+const PATROL = [[4,1],[12,4],[19,1],[20,7],[12,8],[4,10]];
+const COLORS = ['#f2b200', '#12a5a0', '#d6337c'];
+const V = 1.6, ACC = 2.2, SPIN = 4;            // m/s, m/s², rad/s
+const DRAIN = 0.7, DRAIN_LOADED = 1.0;         // % per metre, exaggerated so you can see it
+const CHARGE_RATE = 5, DWELL = 2;              // % per second, seconds
+
+const STATIC = new Uint8Array(W * H);
+for (let y = 0; y < H; y++) for (let x = 0; x < W; x++)
+  if (x < 2 || x > 21 || y === 12) STATIC[key(x, y)] = 1;
+RACKS.forEach(r => { for (let y = r.y; y < r.y + r.d; y++) for (let x = r.x; x < r.x + r.w; x++) STATIC[key(x, y)] = 1; });
+CHARGERS.forEach(([x, y]) => STATIC[key(x, y)] = 0);
+const SPECIAL = new Set([...BAYS.A, ...BAYS.B, ...CHARGERS].map(([x, y]) => key(x, y)));
+
+// Painted lanes: robots keep right, so wrong-way travel costs a little extra.
+const EAST = new Set([0,3,7,10]), WEST = new Set([1,4,8,11]), NORTH = new Set([4,12,20]), SOUTH = new Set([3,11,19]);
+const DIRS = [[1,0],[0,1],[-1,0],[0,-1]];
+const wrongWay = (x, y, d) => (d === 0 && WEST.has(y)) || (d === 2 && EAST.has(y)) || (d === 1 && SOUTH.has(x)) || (d === 3 && NORTH.has(x)) ? 0.4 : 0;
+
+function findPath(from, to, blocked) {
+  const [sx, sy] = from, goal = key(to[0], to[1]), N = W * H * 4;
+  if (key(sx, sy) === goal) return [];
+  const dist = new Float64Array(N).fill(1e9), prev = new Int32Array(N).fill(-1), heap = [];
+  const push = (c, s) => { let i = heap.push([c, s]) - 1; while (i) { const p = (i - 1) >> 1; if (heap[p][0] <= heap[i][0]) break; [heap[p], heap[i]] = [heap[i], heap[p]]; i = p; } };
+  const pop = () => { const top = heap[0], last = heap.pop(); if (heap.length) { heap[0] = last; let i = 0; for (;;) { let l = 2*i+1, m = i; if (l < heap.length && heap[l][0] < heap[m][0]) m = l; if (l+1 < heap.length && heap[l+1][0] < heap[m][0]) m = l+1; if (m === i) break; [heap[m], heap[i]] = [heap[i], heap[m]]; i = m; } } return top; };
+  for (let d = 0; d < 4; d++) { const s = key(sx, sy) * 4 + d; dist[s] = 0; push(0, s); }
+  while (heap.length) {
+    const [c, s] = pop(); if (c > dist[s]) continue;
+    const cell = s >> 2, dir = s & 3, x = cell % W, y = (cell / W) | 0;
+    if (cell === goal) { const out = []; for (let k = s; k >= 0 && (k >> 2) !== key(sx, sy); k = prev[k]) out.push([(k >> 2) % W, ((k >> 2) / W) | 0]); return out.reverse(); }
+    for (let d = 0; d < 4; d++) {
+      const nx = x + DIRS[d][0], ny = y + DIRS[d][1];
+      if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
+      const nk = key(nx, ny); if (blocked(nk)) continue;
+      const nc = c + 1 + (d === dir ? 0 : 0.8) + wrongWay(nx, ny, d), ns = nk * 4 + d;
+      if (nc < dist[ns]) { dist[ns] = nc; prev[ns] = s; push(nc, ns); }
+    }
+  }
+  return null;
+}
+function driveTime(from, path) {
+  if (!path.length) return 0;
+  let runs = 1, px = from[0], py = from[1], pd = null;
+  for (const [x, y] of path) { const d = (x - px) + ',' + (y - py); if (pd && d !== pd) runs++; pd = d; px = x; py = y; }
+  return path.length / V + runs * (V / ACC) + runs * 0.4;
+}
+
+class Sim {
+  constructor(kind = 'sandbox', settings = {}) {
+    this.kind = kind; this.t = 0; this.tasks = []; this.logs = []; this.logId = 0; this.seq = 0;
+    this.obstacles = new Set(); this.obstacleRev = 0; this.bid = null; this.lastBid = null; this.flow = {};
+    this.conflicts = 0; this.dist = 0;
+    this.policy = 'fastest'; this.threshold = 15; this.weight = 0.5; Object.assign(this, settings);
+    const mk = (i, cell, soc, th) => ({ i, name: 'robot_' + (i + 1), cell, x: cell[0] + .5, y: cell[1] + .5, th, v: 0, soc,
+      path: [], next: null, goal: null, jobs: [], task: null, queue: [], state: 'IDLE', note: 'ready', wait: 0, idle: 0, load: false, auto: false, active: true, low: soc });
+    if (kind === 'challenge') {
+      this.policy = 'nearest'; this.threshold = 10; this.weight = 0.5;
+      this.robots = [mk(0, [2,3], 17, 0), mk(1, [12,1], 78, Math.PI), mk(2, [19,8], 66, Math.PI)];
+      this.robots[2].active = false;
+      this.challenge = { status: 'ready', limit: 110, need: 5, t: 0 };
+      for (let k = 0; k < 5; k++) this.addTask('A', 'B', true);
+    } else {
+      this.robots = [mk(0, [3,4], 82, 0), mk(1, [12,1], 46, Math.PI), mk(2, [20,8], 27, Math.PI)];
+      this.addTask('A', 'B', true); this.addTask('B', 'A', true);
+    }
+  }
+  log(topic, type, msg, group) { this.logs.push({ id: this.logId++, t: this.t, topic, type, msg, group }); if (this.logs.length > 160) this.logs.shift(); }
+  pulse(k) { this.flow[k] = this.t; }
+
+  /* ---------- tasks ---------- */
+  addTask(from, to, quiet) {
+    const patrol = from === 'patrol';
+    const t = { id: (patrol ? 'patrol' : 'delivery') + '.dispatch-' + this.seq++, type: patrol ? 'patrol' : 'delivery', from, to, state: 'pending', robot: null, made: this.t, retry: 0 };
+    this.tasks.push(t);
+    if (!quiet) this.log('/task_api_requests', 'rmf_task_msgs/ApiRequest', `{category: ${t.type}, ${patrol ? 'places: 6 waypoints' : `pickup: ${ZONES[from]}, dropoff: ${ZONES[to]}`}}`, 'task');
+    return t;
+  }
+  cancel(t) {
+    if (t.state === 'underway' || t.state === 'done') return;
+    if (this.bid && this.bid.task === t) this.bid = null;
+    this.robots.forEach(r => r.queue = r.queue.filter(q => q !== t));
+    this.tasks = this.tasks.filter(q => q !== t);
+    this.log('cancel_task', 'rmf_task_msgs/CancelTask', `{task_id: ${t.id}}`, 'task');
+  }
+  reassign() {
+    let n = 0;
+    this.robots.forEach(r => { r.queue.forEach(t => { t.state = 'pending'; t.robot = null; t.retry = 0; n++; }); r.queue = []; });
+    this.tasks.forEach(t => { if (t.state === 'nobid') { t.state = 'pending'; t.retry = 0; } });
+    if (n) this.log('fleet_adapter', 'reassignment', `${n} task${n > 1 ? 's' : ''} not yet started returned for new bids`, 'task');
+    return n;
+  }
+  legs(t, i) {
+    if (t.type === 'patrol') return PATROL.map((c, n) => ({ k: 'goto', cell: this.freeNear(c), label: 'waypoint ' + (n + 1) }));
+    return [{ k: 'goto', cell: BAYS[t.from][i], label: ZONES[t.from] }, { k: 'dwell', t: DWELL, what: 'load', label: ZONES[t.from] },
+            { k: 'goto', cell: BAYS[t.to][i], label: ZONES[t.to] }, { k: 'dwell', t: DWELL, what: 'unload', label: ZONES[t.to] }];
+  }
+  chargeJobs(r) { return [{ k: 'goto', cell: CHARGERS[r.i], label: 'charger ' + (r.i + 1) }, { k: 'charge' }]; }
+  blocked = k => STATIC[k] === 1 || this.obstacles.has(k);
+  freeNear(c) {
+    if (!this.blocked(key(c[0], c[1]))) return c;
+    for (let d = 1; d < 6; d++) for (let dy = -d; dy <= d; dy++) for (let dx = -d; dx <= d; dx++) { const x = c[0]+dx, y = c[1]+dy; if (x >= 0 && y >= 0 && x < W && y < H && !this.blocked(key(x, y))) return [x, y]; }
+    return c;
+  }
+
+  /* ---------- fleet adapter: what would this task cost robot r? ---------- */
+  runLegs(legs, s) {           // s = {t, soc, pos, loaded}; returns false if no route
+    for (const j of legs) {
+      if (j.k === 'goto') { const p = findPath(s.pos, j.cell, this.blocked); if (!p) return false; s.t += driveTime(s.pos, p); s.soc -= p.length * (s.loaded ? DRAIN_LOADED : DRAIN); s.pos = j.cell; }
+      else if (j.k === 'dwell') { s.t += j.t; s.loaded = j.what === 'load'; }
+      else { s.t += Math.max(0, 100 - s.soc) / CHARGE_RATE; s.soc = 100; }
+    }
+    return true;
+  }
+  needsCharge(r, task, soc, pos) {  // true: must charge first. null: cannot do it at all.
+    const s = { t: 0, soc, pos, loaded: false };
+    if (!this.runLegs(this.legs(task, r.i), s)) return null;
+    const home = findPath(s.pos, CHARGERS[r.i], this.blocked); if (!home) return null;
+    if (s.soc - home.length * DRAIN >= this.threshold) return false;
+    return soc < 99 ? true : null;
+  }
+  estimate(r, task) {
+    const e = { robot: r, ok: false, why: '', wait: 0, charge: 0, drive: 0, penalty: 0, cost: Infinity };
+    if (!r.active) { e.why = 'out of service'; return e; }
+    if (r.soc <= 0) { e.why = 'battery flat'; return e; }
+    const pick = this.legs(task, r.i)[0].cell;
+    const direct = findPath(r.cell, pick, this.blocked);
+    if (!direct) { e.why = 'no route to pickup'; return e; }
+    e.path = direct; e.dist = direct.length;
+    const s = { t: 0, soc: r.soc, pos: r.cell, loaded: r.load }, aware = this.policy !== 'nearest';
+    let jobs = r.jobs;
+    if (r.auto && jobs.length) { const first = r.queue[0] || task; if (this.needsCharge(r, first, r.soc, r.cell) === false) jobs = []; }
+    if (!this.runLegs(jobs, s)) { e.why = 'no route'; return e; }
+    for (const q of [...r.queue, task]) {
+      if (q === task) e.wait = s.t;
+      if (aware) {
+        const need = this.needsCharge(r, q, s.soc, s.pos);
+        if (need === null) { e.why = 'not enough range, even full'; return e; }
+        if (need) { const t0 = s.t, toCh = findPath(s.pos, CHARGERS[r.i], this.blocked);
+          if (!toCh || toCh.length * DRAIN > s.soc) { e.why = 'cannot reach charger'; return e; }
+          this.runLegs(this.chargeJobs(r), s); if (q === task) e.charge = s.t - t0; }
+      }
+      const t1 = s.t; if (!this.runLegs(this.legs(q, r.i), s)) { e.why = 'no route'; return e; }
+      if (q === task) e.drive = s.t - t1;
+    }
+    e.ok = true; e.finish = s.t; e.end = s.soc;
+    if (this.policy === 'nearest') e.cost = e.dist;
+    else { if (this.policy === 'battery') e.penalty = this.weight * (100 - e.end); e.cost = e.finish + e.penalty; }
+    return e;
+  }
+
+  /* ---------- dispatcher: one auction at a time ---------- */
+  stepBid(dt) {
+    if (!this.bid) {
+      const task = this.tasks.find(t => t.state === 'pending') || this.tasks.find(t => t.state === 'nobid' && this.t > t.retry);
+      if (!task) return;
+      task.state = 'bidding'; this.bid = { task, t: 0, phase: 0, policy: this.policy, evals: null };
+      this.pulse('request'); return;
+    }
+    const b = this.bid; b.t += dt;
+    if (b.phase === 0 && b.t > .4) { b.phase = 1; this.pulse('notice'); this.log('/rmf_task/bid_notice', 'rmf_task_msgs/BidNotice', `{task_id: ${b.task.id}, time_window: 2s}`, 'task'); }
+    if (b.phase === 1 && b.t > .8) {
+      b.phase = 2; b.policy = this.policy; b.evals = this.robots.map(r => this.estimate(r, b.task));
+      b.win = b.evals.filter(e => e.ok).sort((p, q) => p.cost - q.cost)[0] || null; this.lastBid = b;
+    }
+    if (b.phase === 2 && b.t > 1.9) {
+      b.phase = 3; this.pulse('bid');
+      this.log('/rmf_task/bid_response', 'rmf_task_msgs/BidResponse', b.win ? `{has_proposal: true, fleet_name: warehouse_fleet, expected_robot_name: ${b.win.robot.name}, new_cost: ${b.win.cost.toFixed(1)}}` : `{has_proposal: false, errors: [${b.evals.map(e => e.robot.name + ' ' + e.why).join(', ')}]}`, 'task');
+    }
+    if (b.phase === 3 && b.t > 2.3) {
+      const t = b.task; this.bid = null; b.phase = 4;
+      if (!b.win || !b.win.robot.active || b.win.robot.soc <= 0) { t.state = 'nobid'; t.retry = this.t + 6; this.log('rmf_dispatcher_node', 'bidding result', `task [${t.id}] has no submissions during bidding`, 'task'); return; }
+      const r = b.win.robot; t.state = 'assigned'; t.robot = r.i; r.queue.push(t); this.pulse('award');
+      this.log('/rmf_task/dispatch_request', 'rmf_task_msgs/DispatchCommand', `{type: AWARD, fleet_name: warehouse_fleet, task_id: ${t.id}}`, 'task');
+      this.log('/rmf_task/dispatch_ack', 'rmf_task_msgs/DispatchAck', `{success: true}  queued on ${r.name}`, 'task');
+    }
+  }
+
+  /* ---------- robots ---------- */
+  setState(r, s, note) {
+    r.note = note;
+    if (r.state === s) return; r.state = s; this.pulse('state');
+    this.log('/fleet_states', 'rmf_fleet_msgs/FleetState', `{name: ${r.name}, mode: ${s === 'OFFLINE' ? 'EMERGENCY' : s}, battery_percent: ${r.soc.toFixed(0)}, location: {x: ${r.x.toFixed(1)}, y: ${r.y.toFixed(1)}}}`, 'fleet');
+  }
+  dock(r) { // operator sends a robot to its charger; a task in progress finishes first
+    if (r.task || r.jobs.some(j => j.k === 'charge') || r.soc <= 0) return;
+    r.jobs = this.chargeJobs(r); r.auto = false; r.goal = null;
+    this.log('fleet_adapter', 'ChargeBattery', `operator sent ${r.name} to charger ${r.i + 1}`, 'fleet');
+  }
+  setActive(r, on) { r.active = on; this.log('fleet_adapter', on ? 'recommission' : 'decommission', `${r.name} ${on ? 'accepts new tasks' : 'takes no new tasks'}`, 'fleet'); }
+  nextJob(r, dt) {
+    if (r.task) { const t = r.task; t.state = 'done'; t.done = this.t; r.task = null; this.log('/task_state_update', 'task state', `{booking: ${t.id}, status: completed}`, 'task'); }
+    const aware = this.policy !== 'nearest', q = r.queue[0];
+    if (q) {
+      if (aware && this.needsCharge(r, q, r.soc, r.cell) === true) { r.jobs = this.chargeJobs(r); r.auto = false; this.log('fleet_adapter', 'ChargeBattery', `added before ${q.id} for ${r.name} at ${r.soc.toFixed(0)}%`, 'fleet'); return; }
+      r.queue.shift(); r.task = q; q.state = 'underway'; q.start = this.t; r.jobs = this.legs(q, r.i); r.idle = 0;
+      this.log('/task_state_update', 'task state', `{booking: ${q.id}, status: underway, assigned_to: ${r.name}}`, 'task'); this.pulse('traffic');
+      this.log('/rmf_traffic/itinerary_set', 'rmf_traffic_msgs/ItinerarySet', `${r.name} registers its route`, 'traffic');
+      return;
+    }
+    r.idle += dt; this.setState(r, 'IDLE', 'ready'); r.v = 0;
+    const [cx, cy] = CHARGERS[r.i], home = r.cell[0] === cx && r.cell[1] === cy;
+    if (aware && r.idle > 4 && r.soc < this.threshold + 12 && !(home && r.soc > 99)) { r.jobs = this.chargeJobs(r); r.auto = true; r.idle = 0; this.log('fleet_adapter', 'ChargeBattery', `${r.name} is idle at ${r.soc.toFixed(0)}% and heads to its charger`, 'fleet'); }
+  }
+  others(r) { const m = new Map(); this.robots.forEach(o => { if (o !== r) { m.set(key(...o.cell), o); if (o.next) m.set(key(...o.next), o); } }); return m; }
+  drain(r, d) { r.soc = Math.max(0, r.soc - d); r.low = Math.min(r.low, r.soc); }
+  stepRobot(r, dt) {
+    if (r.soc <= 0) { r.v = 0; if (r.state !== 'OFFLINE') this.log('/fleet_states', 'WARN', `${r.name} battery is flat, blocking its cell`, 'fleet'); this.setState(r, 'OFFLINE', 'battery flat'); return; }
+    if (r.auto && r.jobs.length && r.queue.length && !r.next && this.needsCharge(r, r.queue[0], r.soc, r.cell) === false) { r.jobs = []; r.goal = null; r.path = []; r.auto = false; }
+    if (!r.jobs.length) { this.nextJob(r, dt); if (!r.jobs.length) { this.drain(r, .02 * dt); return; } }
+    const j = r.jobs[0];
+    if (j.k === 'dwell') { r.v = 0; this.setState(r, 'WAITING', (j.what === 'load' ? 'loading at ' : 'unloading at ') + j.label); j.left = (j.left ?? j.t) - dt; if (j.left <= 0) { r.load = j.what === 'load'; r.jobs.shift(); } return; }
+    if (j.k === 'charge') { r.v = 0; this.setState(r, 'CHARGING', 'on charger ' + (r.i + 1)); r.soc = Math.min(100, r.soc + CHARGE_RATE * dt); if (r.soc >= 100) { r.jobs.shift(); r.auto = false; } return; }
+    if (r.goal !== j.cell) { r.goal = j.cell; const p = findPath(r.next || r.cell, j.cell, this.blocked); r.path = p || []; r.stuck = !p; r.wait = 0; }
+    let left = dt;
+    for (let guard = 0; guard < 8 && left > 1e-6; guard++) {
+      if (!r.next) {
+        if (r.cell[0] === j.cell[0] && r.cell[1] === j.cell[1]) { r.jobs.shift(); r.goal = null; r.path = []; return; }
+        if (r.stuck) { r.v = 0; r.wait += left; this.setState(r, 'WAITING', 'no route to ' + j.label); if (r.wait > 1.5) { r.goal = null; j.tries = (j.tries || 0) + 1; if (j.tries > 3 && j.label.startsWith('waypoint')) { r.jobs.shift(); this.log('fleet_adapter', 'WARN', `${r.name} skips ${j.label}, no route`, 'traffic'); } } return; }
+        const n = r.path[0]; if (!n) { r.goal = null; return; }
+        const nk = key(...n);
+        if (this.blocked(nk)) { r.goal = null; return; }
+        const others = this.others(r), o = others.get(nk);
+        if (o) {
+          if (r.wait === 0) { this.conflicts++; this.pulse('traffic'); this.log('/rmf_traffic/negotiation_notice', 'conflict', `${r.name} and ${o.name} want the same cell (${n[0]}, ${n[1]})`, 'traffic'); }
+          r.v = 0; r.wait += left; this.setState(r, 'WAITING', 'yielding to ' + o.name);
+          if (r.wait > .6 + .7 * r.i) {
+            const p = findPath(r.cell, j.cell, k => this.blocked(k) || others.has(k));
+            if (p && p.length) { r.path = p; this.log('/rmf_traffic/negotiation_conclusion', 'resolved', `${r.name} takes a new route around ${o.name}`, 'traffic'); }
+            else if (j.label.startsWith('waypoint') && r.wait > 5) { r.jobs.shift(); r.goal = null; }
+            if (p) r.wait = 0; else if (r.wait > 6) r.wait = .01;
+          }
+          return;
+        }
+        r.wait = 0; r.next = n; r.path = r.path.slice(1);
+      }
+      const tx = r.next[0] + .5, ty = r.next[1] + .5, dx = tx - r.x, dy = ty - r.y, d = Math.hypot(dx, dy);
+      let dth = Math.atan2(dy, dx) - r.th; dth = Math.atan2(Math.sin(dth), Math.cos(dth));
+      this.setState(r, 'MOVING', 'to ' + j.label);
+      if (Math.abs(dth) > .02) { r.v = 0; const st = Math.min(Math.abs(dth), SPIN * left); r.th += Math.sign(dth) * st; left -= st / SPIN; continue; }
+      let run = d, px = r.next[0], py = r.next[1]; const hx = r.next[0] - r.cell[0], hy = r.next[1] - r.cell[1];
+      for (const [x, y] of r.path) { if (x - px !== hx || y - py !== hy) break; run++; px = x; py = y; }
+      r.v = Math.max(.15, Math.min(V, r.v + ACC * left, Math.sqrt(2 * ACC * run)));
+      const mv = Math.min(d, r.v * left); left -= mv / r.v; this.dist += mv; this.drain(r, mv * (r.load ? DRAIN_LOADED : DRAIN));
+      if (mv >= d - 1e-6) { r.x = tx; r.y = ty; r.cell = r.next; r.next = null; } else { r.x += dx / d * mv; r.y += dy / d * mv; }
+      if (r.soc <= 0) return;
+    }
+  }
+  toggleObstacle(x, y) {
+    const k = key(x, y); if (x < 0 || y < 0 || x >= W || y >= H) return false;
+    if (this.obstacles.has(k)) { this.obstacles.delete(k); this.log('/lane_closure_requests', 'rmf_fleet_msgs/LaneRequest', `{open_lanes: [${x}, ${y}]}`, 'traffic'); }
+    else {
+      if (STATIC[k] || SPECIAL.has(k) || this.robots.some(r => key(...r.cell) === k || (r.next && key(...r.next) === k))) return false;
+      this.obstacles.add(k); this.log('/lane_closure_requests', 'rmf_fleet_msgs/LaneRequest', `{close_lanes: [${x}, ${y}]}`, 'traffic');
+    }
+    this.obstacleRev++; this.robots.forEach(r => r.goal = null); return true;
+  }
+  dropAhead() { // drop a pallet on the route of whichever robot has the longest way to go
+    const r = [...this.robots].sort((a, b) => b.path.length - a.path.length)[0], c = r.path.slice(3, 9).find(([x, y]) => !SPECIAL.has(key(x, y)));
+    return c ? this.toggleObstacle(...c) : this.toggleObstacle(12, 4) || this.toggleObstacle(11, 7);
+  }
+  step(dt) {
+    const c = this.challenge; if (c && c.status !== 'running') return;
+    this.t += dt; this.stepBid(dt); this.robots.forEach(r => this.stepRobot(r, dt));
+    if (c) {
+      c.t += dt; c.done = this.tasks.filter(t => t.state === 'done').length;
+      const flat = this.robots.find(r => r.soc <= 0);
+      if (flat) { c.status = 'lost'; c.why = `${flat.name} ran flat ${flat.load ? 'while carrying an order' : 'on the floor'}. The order it was given needed more charge than it had.`; }
+      else if (c.done >= c.need) c.status = 'won';
+      else if (c.t >= c.limit) { c.status = 'lost'; c.why = `Time ran out with ${c.done} of ${c.need} orders delivered. Look at which robots had nothing to do.`; }
+    }
+  }
+}
+</script>
+
+<script id="scene-code">
+/* ============================================================
+   2. RENDERING. Scene3D is the camera view (three.js).
+      drawMap is the RViz-style occupancy map on a 2D canvas.
+   ============================================================ */
+const STATE_HEX = { IDLE: '#b9d4e6', MOVING: '#2f8cff', CHARGING: '#27d267', WAITING: '#ffb020', OFFLINE: '#ff2a1f' };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+function makeCanvas(w, h, draw) { const c = document.createElement('canvas'); c.width = w; c.height = h; draw(c.getContext('2d'), w, h); return c; }
+
+function floorCanvases() {
+  const S = 100, w = W * S, h = H * S, Y = y => h - y * S;
+  const color = makeCanvas(w, h, g => {
+    g.fillStyle = '#85857f'; g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 260; i++) { const x = rnd()*w, y = rnd()*h, r = 60 + rnd()*300, d = rnd() > .5, q = g.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, d ? 'rgba(70,72,70,.075)' : 'rgba(235,232,220,.085)'); q.addColorStop(1, 'rgba(120,120,120,0)'); g.fillStyle = q; g.fillRect(x-r, y-r, 2*r, 2*r); }
+    for (let i = 0; i < 26000; i++) { g.fillStyle = rnd() > .5 ? 'rgba(40,40,38,.10)' : 'rgba(255,255,250,.10)'; g.fillRect(rnd()*w, rnd()*h, 1 + rnd()*2, 1 + rnd()*2); }
+    g.strokeStyle = 'rgba(50,50,48,.45)'; g.lineWidth = 3;                      // expansion joints
+    for (let x = 4; x < W; x += 4) { g.beginPath(); g.moveTo(x*S, 0); g.lineTo(x*S, h); g.stroke(); }
+    for (let y = 4; y < H; y += 4) { g.beginPath(); g.moveTo(0, Y(y)); g.lineTo(w, Y(y)); g.stroke(); }
+    const worn = (fn, a) => { g.save(); g.globalAlpha = a; fn(); g.restore(); };
+    worn(() => { g.strokeStyle = '#e9b400'; g.lineWidth = 9;                    // aisle edges around the racks
+      RACKS.forEach(r => g.strokeRect((r.x-.1)*S, Y(r.y+r.d+.1), (r.w+.2)*S, (r.d+.2)*S)); }, .85);
+    worn(() => { g.strokeStyle = '#f3f2ea'; g.lineWidth = 5; g.setLineDash([45, 40]);   // lane centre lines
+      [1, 4, 8, 11].forEach(y => { g.beginPath(); g.moveTo(3*S, Y(y)); g.lineTo(21*S, Y(y)); g.stroke(); });
+      [4, 12, 20].forEach(x => { g.beginPath(); g.moveTo(x*S, Y(2)); g.lineTo(x*S, Y(10)); g.stroke(); }); }, .5);
+    const arrow = (x, y, a) => { g.save(); g.translate(x*S, Y(y)); g.rotate(a); g.fillStyle = '#f3f2ea'; g.globalAlpha = .55; g.beginPath(); g.moveTo(30, 0); g.lineTo(4, -17); g.lineTo(4, -6); g.lineTo(-30, -6); g.lineTo(-30, 6); g.lineTo(4, 6); g.lineTo(4, 17); g.fill(); g.restore(); };
+    [7.5, 15.5].forEach(x => { [0,3,7,10].forEach(y => arrow(x, y+.5, 0)); [1,4,8,11].forEach(y => arrow(x+1.5, y+.5, Math.PI)); });
+    const bay = ([cx, cy], col, n) => { g.save(); g.globalAlpha = .92; g.strokeStyle = col; g.lineWidth = 10; g.strokeRect((cx+.04)*S, Y(cy+.96), .92*S, .92*S); g.globalAlpha = .28; g.fillStyle = col; g.fillRect((cx+.04)*S, Y(cy+.96), .92*S, .92*S); g.globalAlpha = .95; g.fillStyle = '#f7f6ef'; g.font = '700 46px Arial,sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(n, (cx+.5)*S, Y(cy+.5)); g.restore(); };
+    BAYS.A.forEach((c, i) => bay(c, '#0d4d92', 'A' + (i+1))); BAYS.B.forEach((c, i) => bay(c, '#c94a10', 'B' + (i+1))); CHARGERS.forEach((c, i) => bay(c, '#18803e', 'C' + (i+1)));
+    const hatch = (x, y, ww, hh) => { g.save(); g.globalAlpha = .8; g.beginPath(); g.rect(x*S, Y(y+hh), ww*S, hh*S); g.clip(); g.fillStyle = '#e9b400'; g.fillRect(x*S, Y(y+hh), ww*S, hh*S); g.fillStyle = '#23262a'; for (let k = -hh*S; k < ww*S + hh*S; k += 56) { g.beginPath(); const X = x*S + k, B = Y(y); g.moveTo(X, B); g.lineTo(X+28, B); g.lineTo(X+28+hh*S, B-hh*S); g.lineTo(X+hh*S, B-hh*S); g.fill(); } g.restore(); };
+    hatch(1.78, 1.6, .16, 9.4); hatch(22.06, 1.6, .16, 9.4);
+    g.strokeStyle = 'rgba(25,25,25,.10)'; g.lineWidth = 15;                      // tyre marks along the lanes
+    for (let i = 0; i < 26; i++) { const y = [0,1,3,4,7,8,10,11][(rnd()*8)|0] + .3 + rnd()*.4, x = 3 + rnd()*12; g.beginPath(); g.moveTo(x*S, Y(y)); g.bezierCurveTo((x+2)*S, Y(y+.12), (x+4)*S, Y(y-.12), (x+5+rnd()*2)*S, Y(y)); g.stroke(); }
+  });
+  const rough = makeCanvas(w/4, h/4, (g, a, b) => { g.fillStyle = '#8a8a8a'; g.fillRect(0, 0, a, b); for (let i = 0; i < 240; i++) { const x = rnd()*a, y = rnd()*b, r = 10 + rnd()*60, v = rnd() > .5 ? 40 : 215, q = g.createRadialGradient(x, y, 0, x, y, r); q.addColorStop(0, `rgba(${v},${v},${v},.16)`); q.addColorStop(1, `rgba(${v},${v},${v},0)`); g.fillStyle = q; g.fillRect(x-r, y-r, 2*r, 2*r); } });
+  return { color, rough };
+}
+
+class Scene3D {
+  constructor(canvas) {
+    const T = THREE; this.canvas = canvas; this.dummy = new T.Object3D();
+    const R = this.R = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    R.shadowMap.enabled = true; R.shadowMap.type = T.PCFSoftShadowMap; R.toneMapping = T.ACESFilmicToneMapping; R.toneMappingExposure = 1.0;
+    const sc = this.scene = new T.Scene(); sc.background = new T.Color('#23292d');
+    this.cam = new T.PerspectiveCamera(30, 1.7, .5, 200);
+    this.az = 0; this.pol = .66; this.zoom = 1; this.cur = { az: -.35, pol: .95, d: 46, tx: 0, tz: 0 };
+    this.environment(); this.building(); this.racks(); this.stations();
+    this.bots = COLORS.map((c, i) => this.robot(c, i));
+    this.dots = new T.InstancedMesh(new T.CircleGeometry(.085, 16).rotateX(-Math.PI/2), new T.MeshBasicMaterial({ transparent: true, opacity: .95, depthWrite: false, toneMapped: false }), 700);
+    this.dots.frustumCulled = false; this.dots.renderOrder = 2; this.dots.setColorAt(0, new T.Color('#fff')); sc.add(this.dots);
+    this.obs = new T.Group(); sc.add(this.obs); this.obsRev = -1;
+    this.hover = new T.Mesh(new T.PlaneGeometry(.96, .96).rotateX(-Math.PI/2), new T.MeshBasicMaterial({ color: '#ff7a35', transparent: true, opacity: .55, depthWrite: false })); this.hover.position.y = .03; this.hover.visible = false; sc.add(this.hover);
+    this.ray = new T.Raycaster(); this.plane = new T.Plane(new T.Vector3(0, 1, 0), 0);
+  }
+  X(x) { return x - W/2; } Z(y) { return H/2 - y; }
+  mat(color, roughness = .6, metalness = 0, extra) { return new THREE.MeshStandardMaterial({ color, roughness, metalness, ...extra }); }
+  box(w, h, d, m, x, y, z, parent = this.scene) { const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, z); o.castShadow = o.receiveShadow = true; parent.add(o); return o; }
+  environment() { // ceiling strip lights, used for reflections, plus one key light with soft shadows
+    const T = THREE, env = new T.Scene(), room = new T.Mesh(new T.BoxGeometry(40, 16, 26), new T.MeshBasicMaterial({ color: '#59616a', side: T.BackSide })); env.add(room);
+    for (let i = -2; i <= 2; i++) { const l = new T.Mesh(new T.BoxGeometry(1.6, .2, 18), new T.MeshBasicMaterial({ color: new T.Color(9, 9, 8.6) })); l.position.set(i * 7, 7.5, 0); env.add(l); }
+    const p = new T.PMREMGenerator(this.R); this.scene.environment = p.fromScene(env, .03).texture; p.dispose();
+    this.scene.add(new T.HemisphereLight('#eaf1f6', '#6b665c', .4));
+    const k = new T.DirectionalLight('#fff1da', 2.1); k.position.set(-9, 20, 9); k.castShadow = true; k.shadow.mapSize.set(2048, 2048);
+    Object.assign(k.shadow.camera, { left: -15, right: 15, top: 12, bottom: -12, near: 1, far: 50 }); k.shadow.bias = -.0004; k.shadow.normalBias = .03; k.shadow.radius = 4; this.scene.add(k);
+  }
+  tex(c, srgb = true) { const t = new THREE.CanvasTexture(c); if (srgb) t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t; }
+  building() {
+    const T = THREE, f = floorCanvases();
+    const fl = new T.Mesh(new T.PlaneGeometry(W, H).rotateX(-Math.PI/2), new T.MeshStandardMaterial({ map: this.tex(f.color), roughnessMap: this.tex(f.rough, false), roughness: .8, envMapIntensity: .4 })); fl.receiveShadow = true; this.scene.add(fl);
+    const slab = this.box(W + .6, .4, H + .6, this.mat('#5f6264', .9), 0, -.215, 0); slab.castShadow = false;
+    const wallTex = this.tex(makeCanvas(512, 256, (g, a, b) => { for (let x = 0; x < a; x += 32) { const q = g.createLinearGradient(x, 0, x + 32, 0); q.addColorStop(0, '#c3c8c9'); q.addColorStop(.5, '#e6e8e6'); q.addColorStop(.85, '#d5d9d8'); q.addColorStop(1, '#a3a9ab'); g.fillStyle = q; g.fillRect(x, 0, 32, b); } g.fillStyle = '#12487f'; g.fillRect(0, b * .72, a, b * .28); g.fillStyle = 'rgba(0,0,0,.12)'; g.fillRect(0, b * .72, a, 3); }));
+    wallTex.wrapS = T.RepeatWrapping;
+    const wall = (len, x, z, ry) => { const t = wallTex.clone(); t.repeat.set(len / 5, 1); t.needsUpdate = true; const m = new T.Mesh(new T.PlaneGeometry(len, 2.7), new T.MeshStandardMaterial({ map: t, roughness: .7 })); m.position.set(x, 1.35, z); m.rotation.y = ry; m.receiveShadow = true; this.scene.add(m); };
+    wall(W, 0, -H/2, 0); wall(H, -W/2, 0, Math.PI/2); wall(H, W/2, 0, -Math.PI/2);
+    const door = this.tex(makeCanvas(256, 256, (g, a, b) => { g.fillStyle = '#e9ebe9'; g.fillRect(0, 0, a, b); for (let y = 0; y < b; y += 43) { g.fillStyle = 'rgba(0,0,0,.22)'; g.fillRect(0, y, a, 3); g.fillStyle = 'rgba(255,255,255,.7)'; g.fillRect(0, y + 3, a, 3); } g.fillStyle = '#4a5a66'; for (let i = 0; i < 3; i++) g.fillRect(30 + i * 72, 52, 52, 24); }));
+    [3.5, 6.5, 9.5].forEach(y => { const m = new T.Mesh(new T.PlaneGeometry(2.2, 2.3), new T.MeshStandardMaterial({ map: door, roughness: .5 })); m.position.set(-W/2 + .03, 1.15, this.Z(y)); m.rotation.y = Math.PI/2; this.scene.add(m); [-1.18, 1.18].forEach(o => this.box(.1, 2.4, .14, this.mat('#e9b400', .5), -W/2 + .07, 1.2, this.Z(y) + o)); });
+    const col = this.mat('#8f979b', .5, .5); [-12, -4, 4, 12].forEach(x => this.box(.22, 2.7, .22, col, Math.max(-11.88, Math.min(11.88, x)), 1.35, -H/2 + .12));
+  }
+  cardboard() { return this.tex(makeCanvas(256, 256, (g, a, b) => { g.fillStyle = '#c79a66'; g.fillRect(0, 0, a, b); for (let i = 0; i < 900; i++) { g.fillStyle = rnd() > .5 ? 'rgba(90,55,20,.07)' : 'rgba(255,230,190,.07)'; g.fillRect(rnd()*a, rnd()*b, 12 + rnd()*50, 1.5); } g.fillStyle = 'rgba(236,217,178,.75)'; g.fillRect(a*.42, 0, a*.16, b); g.strokeStyle = 'rgba(70,40,10,.5)'; g.lineWidth = 5; g.strokeRect(0, 0, a, b); g.fillStyle = '#f6f5f0'; g.fillRect(20, 150, 74, 56); g.fillStyle = '#2a2a2a'; for (let i = 0; i < 9; i++) g.fillRect(27 + i*7, 158, 1 + (i*7%4), 24); g.fillRect(27, 190, 52, 4); })); }
+  racks() {
+    const T = THREE, up = [], beam = [], deck = [], pal = [], boxes = [], lv = [.16, .95, 1.74];
+    RACKS.forEach(r => { for (let row = 0; row < r.d; row++) {
+      const z = this.Z(r.y + row + .5), x0 = this.X(r.x);
+      for (let x = 0; x <= r.w; x += 2) [-.42, .42].forEach(o => up.push([x0 + x, 1.15, z + o, .08, 2.3, .08]));
+      lv.forEach((y, L) => { for (let x = 0; x < r.w; x += 2) { [-.44, .44].forEach(o => beam.push([x0 + x + 1, y, z + o, 1.94, .11, .05])); deck.push([x0 + x + 1, y + .06, z, 1.92, .02, .86]); }
+        for (let x = 0; x < r.w; x++) { const cx = x0 + x + .5; if (rnd() < .1) continue; pal.push([cx, y + .12, z, .82, .09, .78]);
+          const hmax = L === 2 ? .62 : .52, style = rnd();
+          if (style < .45) boxes.push([cx, y + .17 + hmax/2, z, .76, hmax, .72]);
+          else if (style < .75) { const h = hmax * (.6 + rnd() * .4); [-.19, .19].forEach(o => boxes.push([cx + o, y + .17 + h/2 - (o > 0 ? h * .12 : 0), z, .36, h - (o > 0 ? h * .24 : 0), .66])); }
+          else for (let a = 0; a < 2; a++) for (let b = 0; b < 2; b++) boxes.push([cx + (b - .5) * .38, y + .17 + .125 + a * .25, z + (rnd() - .5) * .06, .35, .24, .6]); } });
+    } });
+    const inst = (arr, m, tint) => { const o = new T.InstancedMesh(new T.BoxGeometry(1, 1, 1), m, arr.length), c = new T.Color(); arr.forEach((b, i) => { this.dummy.position.set(b[0], b[1], b[2]); this.dummy.scale.set(b[3], b[4], b[5]); this.dummy.rotation.set(0, tint ? (rnd() - .5) * .07 : 0, 0); this.dummy.updateMatrix(); o.setMatrixAt(i, this.dummy.matrix); if (tint) { const k = rnd(); c.set(k < .12 ? '#dfe6ea' : k < .2 ? '#7fa3c4' : '#ffffff').multiplyScalar(.78 + rnd() * .22); o.setColorAt(i, c); } }); o.castShadow = o.receiveShadow = true; this.scene.add(o); this.dummy.rotation.set(0, 0, 0); this.dummy.scale.set(1, 1, 1); };
+    this.card = this.mat('#ffffff', .85, 0, { map: this.cardboard() }); this.wood = this.mat('#b98d57', .85);
+    inst(up, this.mat('#174f93', .42, .35)); inst(beam, this.mat('#e8590c', .42, .25)); inst(deck, this.mat('#9da5a9', .4, .7)); inst(pal, this.wood); inst(boxes, this.card, true);
+  }
+  stations() {
+    const T = THREE, steel = this.mat('#aeb5b9', .3, .85), dark = this.mat('#2b3136', .55, .3), white = this.mat('#e9ecec', .45);
+    BAYS.A.forEach(([, y]) => { // roller conveyors from the dock doors
+      const z = this.Z(y + .5); [-.4, .4].forEach(o => this.box(1.55, .12, .06, dark, this.X(.95), .5, z + o)); [[.25, -.36], [.25, .36], [1.6, -.36], [1.6, .36]].forEach(([x, o]) => this.box(.06, .46, .06, dark, this.X(x), .23, z + o));
+      const g = new T.CylinderGeometry(.045, .045, .76, 12).rotateX(Math.PI/2); for (let i = 0; i < 12; i++) { const m = new T.Mesh(g, steel); m.position.set(this.X(.25 + i * .128), .54, z); m.castShadow = true; this.scene.add(m); }
+      this.box(.46, .36, .5, this.card, this.X(.55), .77, z); this.box(.34, .28, .42, this.card, this.X(1.18), .73, z + .06);
+    });
+    BAYS.B.forEach(([, y]) => { // packing benches
+      const z = this.Z(y + .5); this.box(1.1, .06, 1.5, this.mat('#c9a878', .6), this.X(22.9), .84, z); [[22.42, -.68], [22.42, .68], [23.38, -.68], [23.38, .68]].forEach(([x, o]) => this.box(.06, .82, .06, steel, this.X(x), .41, z + o));
+      this.box(.05, .34, .52, dark, this.X(23.25), 1.2, z - .3); const s = this.box(.01, .29, .46, new T.MeshStandardMaterial({ color: '#0a1a28', emissive: '#3f8fd0', emissiveIntensity: .7 }), this.X(23.22), 1.2, z - .3); s.castShadow = false; this.box(.05, .2, .05, dark, this.X(23.25), .97, z - .3);
+      this.box(.42, .28, .4, this.card, this.X(22.75), 1.01, z + .32); this.box(.3, .1, .22, white, this.X(22.7), .92, z - .35);
+    });
+    this.leds = CHARGERS.map(([x], i) => { const X = this.X(x + .5), Z = -H/2 + .16; this.box(.6, .95, .26, white, X, .62, Z); this.box(.5, .2, .04, dark, X, .28, Z + .14); const led = new T.Mesh(new T.BoxGeometry(.42, .07, .02), new T.MeshStandardMaterial({ color: '#111', emissive: '#27d267', emissiveIntensity: 1.5 })); led.position.set(X, .92, Z + .14); this.scene.add(led); this.box(.7, .03, .5, dark, X, .015, Z + .35); return led; });
+    [[3.4, 3], [5.3, 6], [19.2, 4], [21, 7]].forEach(([x, n]) => { for (let i = 0; i < n; i++) { this.box(1, .035, .8, this.wood, this.X(x), .14 * i + .125, this.Z(12.45)); [-.45, 0, .45].forEach(o => this.box(.09, .09, .8, this.wood, this.X(x) + o, .14 * i + .06, this.Z(12.45))); } });
+  }
+  slab(w, l, h, r, m, y, bevel = .02) { const s = new THREE.Shape(), a = l/2 - bevel, b = w/2 - bevel; s.moveTo(-a + r, -b); s.lineTo(a - r, -b); s.quadraticCurveTo(a, -b, a, -b + r); s.lineTo(a, b - r); s.quadraticCurveTo(a, b, a - r, b); s.lineTo(-a + r, b); s.quadraticCurveTo(-a, b, -a, b - r); s.lineTo(-a, -b + r); s.quadraticCurveTo(-a, -b, -a + r, -b); const g = new THREE.ExtrudeGeometry(s, { depth: h - 2*bevel, bevelEnabled: true, bevelSize: bevel, bevelThickness: bevel, bevelSegments: 3, curveSegments: 8 }); g.rotateX(-Math.PI/2); g.translate(0, y + bevel, 0); const o = new THREE.Mesh(g, m); o.castShadow = o.receiveShadow = true; return o; }
+  robot(color, i) { // a low AMR: skirt, painted shell, LED ring in the state colour, lidar, e-stop
+    const T = THREE, g = new T.Group(), black = this.mat('#1c2023', .5, .2);
+    g.add(this.slab(.66, .88, .12, .12, black, .05)); const led = new T.MeshStandardMaterial({ color: '#0a0a0a', emissive: '#2f8cff', emissiveIntensity: 2.2 });
+    const ring = this.slab(.685, .905, .045, .13, led, .165, .01); ring.castShadow = false; g.add(ring);
+    g.add(this.slab(.7, .92, .15, .14, new T.MeshPhysicalMaterial({ color, roughness: .32, metalness: .05, clearcoat: .7, clearcoatRoughness: .2 }), .205, .03)); g.add(this.slab(.54, .62, .03, .06, black, .352, .008));
+    const plate = this.tex(makeCanvas(256, 256, (c, a, b) => { c.fillStyle = '#1c2023'; c.fillRect(0, 0, a, b); c.fillStyle = '#fff'; c.font = '700 190px Arial,sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(i + 1, a/2, b/2 + 10); }));
+    const num = new T.Mesh(new T.PlaneGeometry(.4, .4).rotateX(-Math.PI/2), new T.MeshStandardMaterial({ map: plate, roughness: .7 })); num.position.set(-.05, .386, 0); num.rotation.y = -Math.PI/2; g.add(num);
+    const lid = new T.Mesh(new T.CylinderGeometry(.075, .085, .09, 24), this.mat('#0c0e10', .12, .4)); lid.position.set(.375, .4, 0); lid.castShadow = true; g.add(lid);
+    const cap = new T.Mesh(new T.CylinderGeometry(.08, .08, .02, 24), this.mat('#c8ced2', .3, .8)); cap.position.set(.375, .455, 0); g.add(cap);
+    const stop = new T.Mesh(new T.CylinderGeometry(.03, .03, .04, 16), this.mat('#d3150f', .4)); stop.position.set(-.38, .375, .2); g.add(stop);
+    [-1, 1].forEach(s => { const w = new T.Mesh(new T.CylinderGeometry(.09, .09, .05, 20).rotateX(Math.PI/2), black); w.position.set(0, .09, s * .335); g.add(w); const l = new T.Mesh(new T.BoxGeometry(.02, .035, .1), new T.MeshStandardMaterial({ color: '#fff', emissive: '#fff', emissiveIntensity: 1.6 })); l.position.set(.455, .285, s * .2); g.add(l); });
+    const blob = (inner, size, y, add) => { const t = this.tex(makeCanvas(128, 128, c => { const q = c.createRadialGradient(64, 64, 8, 64, 64, 64); q.addColorStop(0, inner); q.addColorStop(1, inner.replace(/[\d.]+\)$/, '0)')); c.fillStyle = q; c.fillRect(0, 0, 128, 128); })); const m = new T.Mesh(new T.PlaneGeometry(size, size * .82).rotateX(-Math.PI/2), new T.MeshBasicMaterial({ map: t, transparent: true, depthWrite: false, toneMapped: false, blending: add ? T.AdditiveBlending : T.NormalBlending })); m.position.y = y; g.add(m); return m; };
+    blob('rgba(0,0,0,0.75)', 1.35, .012); const glow = blob('rgba(255,255,255,0.55)', 2.1, .016, true);
+    const cargo = new T.Group(); this.box(.5, .32, .44, this.card, -.04, .55, 0, cargo); g.add(cargo); g.userData = { led, glow, cargo }; this.scene.add(g); return g;
+  }
+  crate(x, y) { const g = new THREE.Group(); g.position.set(this.X(x + .5), 0, this.Z(y + .5)); g.rotation.y = ((x * 7 + y * 3) % 5 - 2) * .12; [-.36, 0, .36].forEach(o => this.box(.09, .1, .78, this.wood, o, .05, 0, g)); this.box(.84, .04, .78, this.wood, 0, .12, 0, g); this.box(.5, .4, .5, this.card, -.12, .34, -.08, g); this.box(.3, .26, .34, this.card, .24, .27, .16, g).rotation.y = .4;
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(.11, .42, 20), this.mat('#ff5a12', .5)); cone.position.set(.42, .22, -.36); cone.castShadow = true; g.add(cone); return g; }
+
+  resize(w, h) { this.R.setPixelRatio(Math.min(devicePixelRatio || 1, 2)); this.R.setSize(w, h, false); this.cam.aspect = w / h; this.cam.updateProjectionMatrix(); this.w = w; this.h = h; this.fitKey = null; }
+  place(az, pol, d, tx, tz) { this.cam.position.set(tx + d * Math.sin(pol) * Math.sin(az), d * Math.cos(pol), tz + d * Math.sin(pol) * Math.cos(az)); if (pol < .05) this.cam.up.set(-Math.sin(az), 0, -Math.cos(az)); else this.cam.up.set(0, 1, 0); this.cam.lookAt(tx, .3, tz); this.cam.updateMatrixWorld(); }
+  fit() { // smallest distance at which the whole hall is in frame
+    const k = [this.az, this.pol, this.w, this.h].join(); if (k === this.fitKey) return this.fitD; this.fitKey = k; let lo = 10, hi = 120; const v = new THREE.Vector3();
+    for (let n = 0; n < 16; n++) { const d = (lo + hi) / 2; this.place(this.az, this.pol, d, 0, 0); let ok = true; for (const x of [-W/2, W/2]) for (const z of [-H/2, H/2]) for (const y of [0, z < 0 ? 2.7 : 0]) { v.set(x, y, z).project(this.cam); if (Math.abs(v.x) > .98 || v.y > .96 || v.y < -.97) ok = false; } if (ok) hi = d; else lo = d; }
+    return this.fitD = hi;
+  }
+  pick(px, py) { this.ray.setFromCamera(new THREE.Vector2(px / this.w * 2 - 1, 1 - py / this.h * 2), this.cam); const p = new THREE.Vector3(); return this.ray.ray.intersectPlane(this.plane, p) ? [Math.floor(p.x + W/2), Math.floor(H/2 - p.z)] : null; }
+  project(x, y, h) { const v = new THREE.Vector3(this.X(x), h, this.Z(y)).project(this.cam); return [(v.x + 1) / 2 * this.w, (1 - v.y) / 2 * this.h]; }
+  render(sim, dt, ui) {
+    sim.robots.forEach((r, i) => { const g = this.bots[i], u = g.userData; g.position.set(this.X(r.x), 0, this.Z(r.y)); g.rotation.y = r.th; const hex = STATE_HEX[r.state], blink = r.state === 'WAITING' || r.state === 'OFFLINE' ? .55 + .45 * Math.sin(performance.now() / 160) : 1; u.led.emissive.set(hex); u.led.emissiveIntensity = .4 + 2.2 * blink; u.glow.material.color.set(hex).multiplyScalar(.2 + .35 * blink); u.cargo.visible = r.load; this.leds[i].material.emissive.set(r.state === 'CHARGING' ? '#27d267' : '#3a6ea0'); });
+    let n = 0; const c = new THREE.Color(), dot = (x, y, s) => { if (n >= 700) return; this.dummy.position.set(this.X(x), .025, this.Z(y)); this.dummy.scale.setScalar(s); this.dummy.updateMatrix(); this.dots.setMatrixAt(n, this.dummy.matrix); this.dots.setColorAt(n++, c); };
+    sim.robots.forEach(r => { if (!r.jobs.length || r.jobs[0].k !== 'goto') return; c.set(COLORS[r.i]); let px = r.x, py = r.y; (r.next ? [r.next, ...r.path] : r.path).forEach(([x, y]) => { const X = x + .5, Y = y + .5; dot((px + X) / 2, (py + Y) / 2, .7); dot(X, Y, 1); px = X; py = Y; }); });
+    const b = sim.bid; if (b && b.evals) b.evals.forEach(e => { if (!e.path) return; const win = b.phase >= 3 && e === b.win; if (b.phase >= 3 && !win) return; c.set(win ? '#ffffff' : COLORS[e.robot.i]); const wave = performance.now() / 110; e.path.forEach(([x, y], k) => dot(x + .5, y + .5, (win ? 1.5 : 1.1) + .7 * Math.max(0, Math.sin(wave - k * .6)))); });
+    this.dummy.scale.set(1, 1, 1); this.dots.count = n; this.dots.instanceMatrix.needsUpdate = true; if (this.dots.instanceColor) this.dots.instanceColor.needsUpdate = true;
+    if (this.obsSim !== sim || this.obsRev !== sim.obstacleRev) { this.obsSim = sim; this.obsRev = sim.obstacleRev; this.obs.clear(); sim.obstacles.forEach(k => this.obs.add(this.crate(k % W, (k / W) | 0))); }
+    this.hover.visible = !!ui.hover; if (ui.hover) this.hover.position.set(this.X(ui.hover[0] + .5), .03, this.Z(ui.hover[1] + .5));
+    const f = ui.follow == null ? null : sim.robots[ui.follow], base = this.fit(), z = f ? Math.min(9.5, base) / this.zoom : base / this.zoom, u = this.cur, k = ui.still || !this.warm ? 1 : 1 - Math.exp(-dt * 4.5);
+    this.warm = true; u.az += (this.az - u.az) * k; u.pol += (this.pol - u.pol) * k; u.d += (z - u.d) * k; u.tx += ((f ? this.X(f.x) : 0) - u.tx) * k; u.tz += ((f ? this.Z(f.y) : 0) - u.tz) * k;
+    this.place(u.az, u.pol, u.d, u.tx, u.tz); this.R.render(this.scene, this.cam);
+  }
+}
+
+/* RViz-style map: occupancy grid, planned paths, TF axes and simulated laser returns. */
+function drawMap(cv, sim, w, h, ui) {
+  const dpr = Math.min(devicePixelRatio || 1, 2); if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.fillStyle = '#2f3438'; g.fillRect(0, 0, w, h);
+  const S = Math.min((w - 24) / W, (h - 24) / H), ox = (w - W * S) / 2, oy = (h + H * S) / 2, X = x => ox + x * S, Y = y => oy - y * S; ui.map = { S, ox, oy };
+  g.fillStyle = '#e4e5e2'; g.fillRect(X(0), Y(H), W * S, H * S);
+  const cell = (k, col, pad = 0) => { const x = k % W, y = (k / W) | 0; g.fillStyle = col; g.fillRect(X(x) - pad, Y(y + 1) - pad, S + 2 * pad, S + 2 * pad); };
+  g.save(); g.beginPath(); g.rect(X(0), Y(H), W * S, H * S); g.clip(); for (let k = 0; k < W * H; k++) if (sim.blocked(k)) cell(k, 'rgba(196,70,170,.16)', S * .3); g.restore();
+  for (let k = 0; k < W * H; k++) if (STATIC[k]) cell(k, '#22272b'); sim.obstacles.forEach(k => cell(k, '#8b2a12'));
+  g.strokeStyle = 'rgba(40,50,60,.14)'; g.lineWidth = 1; for (let x = 0; x <= W; x++) { g.beginPath(); g.moveTo(X(x), Y(0)); g.lineTo(X(x), Y(H)); g.stroke(); } for (let y = 0; y <= H; y++) { g.beginPath(); g.moveTo(X(0), Y(y)); g.lineTo(X(W), Y(y)); g.stroke(); }
+  const mark = ([x, y], col, t) => { g.fillStyle = col; g.fillRect(X(x) + 2, Y(y + 1) + 2, S - 4, S - 4); g.fillStyle = '#fff'; g.font = `700 ${Math.max(9, S * .42)}px Barlow,sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(t, X(x + .5), Y(y + .5)); };
+  BAYS.A.forEach((c, i) => mark(c, '#0d4d92', 'A' + (i + 1))); BAYS.B.forEach((c, i) => mark(c, '#c94a10', 'B' + (i + 1))); CHARGERS.forEach((c, i) => mark(c, '#18803e', 'C' + (i + 1)));
+  const line = (pts, col, wd, dash) => { g.save(); g.strokeStyle = col; g.lineWidth = wd; g.lineJoin = 'round'; if (dash) g.setLineDash(dash); g.beginPath(); pts.forEach(([x, y], i) => i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y))); g.stroke(); g.restore(); };
+  if (sim.bid && sim.bid.evals) sim.bid.evals.forEach(e => e.path && line([[e.robot.x, e.robot.y], ...e.path.map(([x, y]) => [x + .5, y + .5])], COLORS[e.robot.i], 2, [4, 5]));
+  sim.robots.forEach(r => { if (r.jobs.length && r.jobs[0].k === 'goto') line([[r.x, r.y], ...(r.next ? [r.next, ...r.path] : r.path).map(([x, y]) => [x + .5, y + .5])], COLORS[r.i], 3.5); });
+  sim.robots.forEach(r => { // laser scan
+    g.fillStyle = '#e3261b'; for (let a = 0; a < 90; a++) { const an = a / 90 * 2 * Math.PI, dx = Math.cos(an), dy = Math.sin(an); for (let d = .5; d < 7; d += .1) { const x = r.x + dx * d, y = r.y + dy * d, k = key(Math.floor(x), Math.floor(y)); if (x < 0 || y < 0 || x >= W || y >= H || STATIC[k] || sim.obstacles.has(k)) { g.fillRect(X(x) - 1.2, Y(y) - 1.2, 2.4, 2.4); break; } } } });
+  sim.robots.forEach(r => { g.save(); g.translate(X(r.x), Y(r.y)); g.rotate(-r.th); g.fillStyle = COLORS[r.i]; g.strokeStyle = '#16202a'; g.lineWidth = 1.5; g.beginPath(); g.roundRect(-.46 * S, -.35 * S, .92 * S, .7 * S, .12 * S); g.fill(); g.stroke(); g.lineWidth = 3; g.strokeStyle = '#d3150f'; g.beginPath(); g.moveTo(0, 0); g.lineTo(.8 * S, 0); g.stroke(); g.strokeStyle = '#18a03e'; g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -.8 * S); g.stroke(); g.restore(); });
+  g.lineWidth = 3; g.strokeStyle = '#d3150f'; g.beginPath(); g.moveTo(X(0), Y(0)); g.lineTo(X(1.5), Y(0)); g.stroke(); g.strokeStyle = '#18a03e'; g.beginPath(); g.moveTo(X(0), Y(0)); g.lineTo(X(0), Y(1.5)); g.stroke(); g.fillStyle = '#fff'; g.font = '600 13px Barlow,sans-serif'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText('map', X(.15), Y(.5));
+  if (ui.hover) { g.fillStyle = 'rgba(255,122,53,.5)'; g.fillRect(X(ui.hover[0]), Y(ui.hover[1] + 1), S, S); }
+}
+</script>
+
+<script id="ui-code">
+{
+/* ============================================================
+   3. INTERFACE. React via htm templates, so no build step.
+   ============================================================ */
+const html = htm.bind(React.createElement), { useState, useEffect, useRef } = React, I = window.LucideReact;
+const STATES = { IDLE: ['text-idle', 'CirclePause'], MOVING: ['text-moving', 'Navigation'], CHARGING: ['text-charging', 'BatteryCharging'], WAITING: ['text-waiting', 'Hourglass'], OFFLINE: ['text-offline', 'TriangleAlert'] };
+const Icon = ({ n, s = 18, c = '' }) => I[n] ? html`<${I[n]} size=${s} className=${'shrink-0 ' + c} aria-hidden="true" />` : null;
+const Chip = ({ s }) => html`<span className=${'inline-flex items-center gap-1.5 font-semibold text-[14px] ' + STATES[s][0]}><${Icon} n=${STATES[s][1]} s=${16} />${s}</span>`;
+const Swatch = ({ i }) => html`<span className="inline-block size-3.5 rounded-sm shrink-0" style=${{ background: COLORS[i] }}></span>`;
+const still = matchMedia('(prefers-reduced-motion:reduce)').matches;
+const POLICY = {
+  nearest: ['Nearest robot', 'Naive. Picks the shortest drive to the pickup and ignores battery and queue.'],
+  fastest: ['DefaultFastest', 'Picks the earliest finish: queue, charging stop and driving all count.'],
+  battery: ['BatteryAware', 'Earliest finish, plus a penalty for ending with a low battery.'],
+};
+const taskLabel = t => t.type === 'patrol' ? 'Patrol the aisles' : `${ZONES[t.from]} to ${ZONES[t.to]}`;
+
+function Stage({ simRef, ui, speed, setSpeed, paused, setPaused, view, setView, placing, setPlacing, follow, setFollow, tick, reset }) {
+  const wrap = useRef(), gl = useRef(), map = useRef(), tags = useRef([]), zone = useRef([]), scene = useRef(), [noGL, setNoGL] = useState(false);
+  const cfg = useRef(); cfg.current = { speed, paused, view: noGL ? 'map' : view, follow, placing };
+  useEffect(() => {
+    let raf, last = performance.now(), seen = true, size = [0, 0], acc = 0;
+    try { scene.current = new Scene3D(gl.current); } catch (e) { console.warn(e); setNoGL(true); }
+    const io = new IntersectionObserver(e => seen = e[0].isIntersecting); io.observe(wrap.current);
+    const loop = now => {
+      raf = requestAnimationFrame(loop); const real = Math.min(.05, (now - last) / 1000), c = cfg.current, sim = simRef.current, S = scene.current; last = now;
+      if (!c.paused) { const n = Math.ceil(c.speed); for (let i = 0; i < n; i++) sim.step(real * c.speed / n); }
+      acc += real; if (acc > .12) { acc = 0; tick(); }
+      if (!seen) return;
+      const w = wrap.current.clientWidth, h = wrap.current.clientHeight; if (w !== size[0] || h !== size[1]) { size = [w, h]; S && S.resize(w, h); }
+      ui.follow = c.follow; ui.still = still; let proj;
+      if (c.view === 'map') { drawMap(map.current, sim, w, h, ui); const m = ui.map; proj = (x, y) => [m.ox + x * m.S, m.oy - y * m.S - m.S * .55]; }
+      else { S.pol = c.view === 'top' ? 0 : ui.pol; S.az = c.view === 'top' ? 0 : ui.az; S.zoom = ui.zoom; S.render(sim, real, ui); proj = (x, y, z) => S.project(x, y, z); }
+      sim.robots.forEach((r, i) => { const el = tags.current[i]; if (!el) return; const [x, y] = proj(r.x, r.y, r.load ? 1.05 : .75); el.style.transform = `translate(${Math.max(44, Math.min(w - 44, x))}px,${Math.max(58, y)}px) translate(-50%,-100%)`; el.lastChild.textContent = Math.round(r.soc) + '%'; });
+      [[1.5, 11.1], [22.5, 11.1]].forEach(([x, y], i) => { const el = zone.current[i], p = proj(x, y, .1); el.style.transform = `translate(${Math.max(40, Math.min(w - 46, p[0]))}px,${p[1]}px) translate(-50%,-50%)`; });
+    };
+    raf = requestAnimationFrame(loop); return () => { cancelAnimationFrame(raf); io.disconnect(); };
+  }, []);
+  const cellAt = e => { const b = wrap.current.getBoundingClientRect(), x = e.clientX - b.left, y = e.clientY - b.top; if (cfg.current.view === 'map') { const m = ui.map; return m && [Math.floor((x - m.ox) / m.S), Math.floor((m.oy - y) / m.S)]; } return scene.current && scene.current.pick(x, y); };
+  const drag = useRef(null);
+  const down = e => { drag.current = { x: e.clientX, y: e.clientY, az: ui.az, pol: ui.pol, moved: false }; };
+  const move = e => { const d = drag.current; if (d && e.buttons) { const dx = e.clientX - d.x, dy = e.clientY - d.y; if (Math.hypot(dx, dy) > 6) d.moved = true; if (d.moved && cfg.current.view === 'cam') { ui.az = Math.max(-1.1, Math.min(1.1, d.az - dx * .006)); if (e.pointerType === 'mouse') ui.pol = Math.max(.12, Math.min(1.2, d.pol - dy * .005)); } }
+    ui.hover = placing && e.pointerType === 'mouse' ? cellAt(e) : null; if (ui.hover && (ui.hover[0] < 0 || ui.hover[1] < 0 || ui.hover[0] >= W || ui.hover[1] >= H)) ui.hover = null; };
+  const up = e => { const d = drag.current; drag.current = null; if (!placing || !d || d.moved) return; const c = cellAt(e); if (c) simRef.current.toggleObstacle(c[0], c[1]); tick(); };
+  const cur = noGL ? 'map' : view, V3 = [['cam', 'Camera', 'Video'], ['top', 'Overhead', 'Square'], ['map', 'RViz map', 'Map']];
+  return html`<div className="flex flex-col bg-[#10181e] rounded-lg overflow-hidden">
+    <div ref=${wrap} onPointerDown=${down} onPointerMove=${move} onPointerUp=${up} onPointerLeave=${() => { ui.hover = null; }} className=${'relative w-full aspect-[4/3] sm:aspect-[16/10] lg:aspect-auto lg:flex-1 lg:min-h-[460px] select-none ' + (placing ? 'cursor-crosshair' : cur === 'cam' ? 'cursor-grab active:cursor-grabbing' : '')} style=${{ touchAction: 'pan-y' }} role="img" aria-label="Live warehouse with three mobile robots, two zones and three chargers">
+      <canvas ref=${gl} className=${'absolute inset-0 w-full h-full ' + (cur === 'map' ? 'invisible' : '')}></canvas>
+      <canvas ref=${map} className=${'absolute inset-0 w-full h-full ' + (cur === 'map' ? '' : 'invisible')}></canvas>
+      <div className="absolute inset-0 overflow-hidden pointer-events-none">
+        ${['Dock A', 'Packing B'].map((z, i) => html`<span key=${z} ref=${e => zone.current[i] = e} className="absolute left-0 top-0 whitespace-nowrap px-1.5 rounded-sm text-[13px] font-semibold text-white" style=${{ background: i ? '#b8420c' : '#0d4d92' }}>${z}</span>`)}
+        ${[0, 1, 2].map(i => html`<span key=${i} ref=${e => tags.current[i] = e} className="absolute left-0 top-0 flex items-center gap-1.5 whitespace-nowrap px-1.5 py-0.5 rounded-sm bg-[#10181ee0] text-white text-[13px] font-semibold"><${Swatch} i=${i} /><span className="hidden sm:inline">robot_${i + 1}</span><span className="tabular-nums">0%</span></span>`)}
+      </div>
+      <div className="absolute left-2 top-2 flex rounded-md overflow-hidden" role="group" aria-label="View">
+        ${V3.map(([k, n, ic]) => html`<button key=${k} disabled=${noGL && k !== 'map'} aria-pressed=${cur === k} onPointerDown=${e => e.stopPropagation()} onClick=${() => { setView(k); if (k === 'map') setFollow(null); }} className=${'glass rounded-none ' + (cur === k ? 'glass-on' : '')}><${Icon} n=${ic} s=${16} /><span className="hidden sm:inline">${n}</span><span className="sr-only sm:hidden">${n}</span></button>`)}
+      </div>
+      ${cur !== 'map' && html`<div className="absolute right-2 top-2 flex gap-1">
+        <button className="glass px-0" aria-label="Zoom in" onPointerDown=${e => e.stopPropagation()} onClick=${() => { ui.zoom = Math.min(2.4, ui.zoom * 1.25); }}><${Icon} n="ZoomIn" /></button>
+        <button className="glass px-0" aria-label="Zoom out" onPointerDown=${e => e.stopPropagation()} onClick=${() => { ui.zoom = Math.max(1, ui.zoom / 1.25); }}><${Icon} n="ZoomOut" /></button></div>`}
+    </div>
+    <div className="flex flex-wrap items-center gap-2 p-2">
+      <button className="glass bg-[#d94f0c] hover:bg-[#b8420c]" onClick=${() => setPaused(!paused)}><${Icon} n=${paused ? 'Play' : 'Pause'} />${paused ? 'Run' : 'Pause'}</button>
+      <div className="flex rounded-md overflow-hidden" role="group" aria-label="Simulation speed">${[1, 2, 4].map(s => html`<button key=${s} aria-pressed=${speed === s} onClick=${() => setSpeed(s)} className=${'glass rounded-none bg-[#263038] ' + (speed === s ? 'glass-on' : '')}>${s}×</button>`)}</div>
+      <button className=${'glass bg-[#263038] ' + (placing ? 'glass-on' : '')} aria-pressed=${placing} onClick=${() => { setPlacing(!placing); ui.hover = null; }}><${Icon} n="TrafficCone" />${placing ? 'Click the floor to add or remove' : 'Place obstacles'}</button>
+      <button className="glass bg-[#263038]" onClick=${() => { simRef.current.dropAhead(); tick(); }}><${Icon} n="PackageX" />Block a route</button>
+      <button className="glass bg-[#263038]" onClick=${reset}><${Icon} n="RotateCcw" />Reset</button>
+      ${follow != null && html`<button className="glass bg-[#263038]" onClick=${() => setFollow(null)}><${Icon} n="Maximize" />Whole hall</button>`}
+    </div>
+    ${noGL && html`<p className="px-3 pb-3 text-white text-[14px]">This browser has no WebGL, so only the RViz map is available.</p>`}
+  </div>`;
+}
+
+function Dispatcher({ sim, act }) {
+  const open = sim.tasks.filter(t => t.state !== 'done'), done = sim.tasks.filter(t => t.state === 'done'), ch = sim.kind === 'challenge';
+  const label = t => ({ pending: 'waiting for auction', bidding: 'robots bidding', nobid: 'no bids, retrying' })[t.state] || `robot_${t.robot + 1}, ${t.state === 'underway' ? 'underway' : 'queued'}`;
+  return html`<section className="card flex flex-col gap-4" aria-label="Task dispatcher">
+    <h2 className="text-[22px] font-bold leading-tight">Task dispatcher</h2>
+    ${!ch && html`<div className="grid grid-cols-2 gap-2">
+      <button className="btn btn-main" onClick=${() => act(() => sim.addTask('A', 'B'))}><${Icon} n="PackagePlus" />Dock A to B</button>
+      <button className="btn btn-main" onClick=${() => act(() => sim.addTask('B', 'A'))}><${Icon} n="PackagePlus" />Packing B to A</button>
+      <button className="btn" onClick=${() => act(() => sim.addTask('patrol'))}><${Icon} n="Route" />Patrol</button>
+      <button className="btn" onClick=${() => act(() => { for (let i = 0; i < 4; i++) sim.addTask(i % 2 ? 'B' : 'A', i % 2 ? 'A' : 'B'); })}><${Icon} n="Layers" />Rush of four</button>
+    </div>`}
+    <fieldset className="border-0 p-0 m-0"><legend className="font-semibold mb-1.5">Assignment policy</legend>
+      <div className="grid grid-cols-3 rounded-md overflow-hidden border border-line">${Object.entries(POLICY).map(([k, [n]]) => html`<button key=${k} aria-pressed=${sim.policy === k} onClick=${() => act(() => { sim.policy = k; })} className=${'min-h-11 px-1 text-[14px] leading-tight font-semibold cursor-pointer [overflow-wrap:anywhere] ' + (sim.policy === k ? 'bg-steel text-white' : 'bg-panel text-ink hover:bg-sunk')}>${n}</button>`)}</div>
+      <p className="text-soft text-[14px] mt-1.5 leading-snug">${POLICY[sim.policy][1]}</p></fieldset>
+    <div className="grid gap-x-4 grid-cols-1 min-[480px]:grid-cols-2 lg:grid-cols-1">
+      <label htmlFor="thr" className="text-[15px]"><span className="flex justify-between gap-2"><span>Recharge threshold</span><b className="tabular-nums">${sim.threshold}%</b></span><input id="thr" type="range" min="5" max="50" step="5" value=${sim.threshold} disabled=${sim.policy === 'nearest'} onChange=${e => act(() => { sim.threshold = +e.target.value; })} /></label>
+      <label htmlFor="wgt" className="text-[15px]"><span className="flex justify-between gap-2"><span>Battery penalty</span><b className="tabular-nums">${sim.weight.toFixed(1)} s/%</b></span><input id="wgt" type="range" min="0" max="2" step="0.1" value=${sim.weight} disabled=${sim.policy !== 'battery'} onChange=${e => act(() => { sim.weight = +e.target.value; })} /></label>
+    </div>
+    <div><div className="flex flex-wrap items-center justify-between gap-2 mb-1"><h3 className="font-semibold">Open tasks <span className="text-soft font-normal tabular-nums">${open.length}, ${done.length} done</span></h3>
+      <button className="btn min-h-9 text-[14px]" onClick=${() => act(() => sim.reassign())} disabled=${!sim.robots.some(r => r.queue.length)}><${Icon} n="RefreshCw" s=${16} />Re-bid queue</button></div>
+      <ul className="max-h-[204px] overflow-y-auto divide-y divide-line list-none p-0 m-0">
+        ${!open.length && html`<li className="py-3 text-soft">No open tasks. Queue a delivery to start an auction.</li>`}
+        ${open.map(t => html`<li key=${t.id} className="flex items-center gap-2 py-1.5 min-h-11">
+          ${t.robot != null ? html`<${Swatch} i=${t.robot} />` : html`<${Icon} n=${t.state === 'nobid' ? 'CircleAlert' : 'Gavel'} s=${16} c=${t.state === 'nobid' ? 'text-offline' : 'text-soft'} />`}
+          <span className="flex-1 leading-tight"><span className="font-medium">${taskLabel(t)}</span><span className="block text-soft text-[14px]">#${t.id.split('-')[1]}, ${label(t)}</span></span>
+          ${t.state !== 'underway' && !ch && html`<button aria-label=${'Cancel task ' + t.id} className="size-11 -my-1 grid place-items-center rounded-md text-soft hover:text-offline cursor-pointer" onClick=${() => act(() => sim.cancel(t))}><${Icon} n="X" /></button>`}</li>`)}
+      </ul></div>
+  </section>`;
+}
+
+function RobotCard({ r, sim, act, follow, setFollow }) {
+  const lock = sim.kind === 'challenge', col = r.soc < 15 ? 'var(--offline)' : r.soc < 30 ? 'var(--waiting)' : 'var(--charging)';
+  return html`<article className="card !p-4 flex flex-col gap-2">
+    <div className="flex items-center gap-2 flex-wrap"><${Swatch} i=${r.i} /><h3 className="font-bold text-[18px] mr-auto">${r.name}</h3><${Chip} s=${r.state} /></div>
+    <p className="text-soft text-[14px] leading-snug min-h-5">${r.active ? '' : 'Out of service. '}${r.note}${r.task ? `, task #${r.task.id.split('-')[1]}` : ''}${r.queue.length ? `, ${r.queue.length} queued` : ''}</p>
+    <div className="flex items-end gap-2"><b className="text-[32px] leading-none tabular-nums">${Math.round(r.soc)}%</b><span className="flex-1 h-3.5 rounded-sm bg-sunk border border-line overflow-hidden mb-0.5"><span className="block h-full" style=${{ width: r.soc + '%', background: col }}></span></span></div>
+    <label htmlFor=${'soc' + r.i} className="text-[14px] text-soft">${lock ? 'Battery (locked in the challenge)' : 'Set battery level'}<input id=${'soc' + r.i} type="range" min="0" max="100" value=${Math.round(r.soc)} disabled=${lock} onChange=${e => act(() => { r.soc = +e.target.value; if (r.soc > 0 && r.state === 'OFFLINE') r.goal = null; })} /></label>
+    <div className="grid grid-cols-3 gap-1.5">
+      <button className="btn !px-1 text-[14px]" onClick=${() => act(() => sim.dock(r))} disabled=${!!r.task || r.jobs.some(j => j.k === 'charge') || r.soc <= 0}>Charge</button>
+      <button className=${'btn !px-1 text-[14px] ' + (r.active ? '' : 'btn-on')} aria-pressed=${!r.active} onClick=${() => act(() => sim.setActive(r, !r.active))}>${r.active ? 'Retire' : 'Return'}</button>
+      <button className=${'btn !px-1 text-[14px] ' + (follow === r.i ? 'btn-on' : '')} aria-pressed=${follow === r.i} onClick=${() => setFollow(follow === r.i ? null : r.i)}>Follow</button>
+    </div></article>`;
+}
+
+function Architecture({ sim }) {
+  const on = (...k) => k.some(x => sim.flow[x] != null && sim.t - sim.flow[x] < 1), b = sim.bid, held = sim.robots.reduce((n, r) => n + 1 + (r.next ? 1 : 0), 0);
+  const node = (icon, name, sub, lit) => html`<div className=${'rounded-md p-3 flex-1 transition-colors ' + (lit ? 'bg-[#d94f0c] text-white' : 'bg-white/12 text-white')}><div className="flex items-center gap-2 font-bold leading-tight"><${Icon} n=${icon} />${name}</div><p className="text-[14px] leading-snug mt-1 text-white/90">${sub}</p></div>`;
+  const wire = (out, back, a, z) => html`<div className="flex md:flex-col justify-center items-center gap-x-4 gap-y-1 text-[13px] text-white/75 mono py-1 md:px-1">
+    <span className=${'inline-flex items-center gap-1 ' + (a ? 'text-white font-semibold' : '')}><${Icon} n="ArrowRight" s=${16} c="rotate-90 md:rotate-0" />${out}</span>${back && html`<span className=${'inline-flex items-center gap-1 ' + (z ? 'text-white font-semibold' : '')}><${Icon} n="ArrowLeft" s=${16} c="rotate-90 md:rotate-0" />${back}</span>`}</div>`;
+  return html`<section className="bg-steel text-white rounded-lg p-4 sm:p-5" aria-label="Fleet architecture">
+    <h2 className="text-[22px] font-bold leading-tight mb-3">Who talks to whom</h2>
+    <div className="flex flex-col md:flex-row md:items-stretch gap-1">
+      ${node('Gavel', 'Dispatcher', b ? `Auctioning task #${b.task.id.split('-')[1]}` : 'Waiting for a task request', on('request', 'award'))}
+      ${wire('bid_notice', 'bid_response', on('notice', 'award'), on('bid'))}
+      ${node('Cpu', 'Fleet adapter', b && b.phase === 2 ? 'Costing the task for each robot' : b && b.phase === 3 ? (b.win ? `Proposes ${b.win.robot.name}` : 'No proposal') : 'warehouse_fleet, 3 robots', on('notice', 'bid') || (b && b.phase === 2))}
+      ${wire('commands', 'fleet_states', on('award'), on('state'))}
+      <div className="flex-1 grid gap-1">${sim.robots.map(r => html`<div key=${r.i} className="flex items-center gap-2 rounded-md bg-white/12 px-2.5 py-1.5 text-[14px]"><${Swatch} i=${r.i} /><span className="mr-auto">${r.name}</span><b>${r.state}</b></div>`)}</div>
+    </div>
+    <div className=${'mt-2 rounded-md p-3 flex flex-wrap items-center gap-x-4 gap-y-1 transition-colors ' + (on('traffic') ? 'bg-[#d94f0c]' : 'bg-white/12')}><span className="flex items-center gap-2 font-bold"><${Icon} n="TrafficCone" />Traffic schedule and negotiator</span><span className="text-[14px]">${held} cells reserved, ${sim.conflicts} conflict${sim.conflicts === 1 ? '' : 's'} so far. Module 2 opens this box.</span></div>
+  </section>`;
+}
+
+function Bids({ sim }) {
+  const b = sim.lastBid, near = b && b.policy === 'nearest', max = b ? Math.max(1, ...b.evals.filter(e => e.ok).map(e => e.cost)) : 1;
+  const SEG = [['wait', 'busy', '#7d8a93'], ['charge', 'charging', '#1b7a3d'], ['drive', 'doing the task', '#1264b8'], ['penalty', 'battery penalty', '#b8420c']];
+  return html`<section className="card" aria-label="Last auction"><h2 className="text-[22px] font-bold leading-tight">${!b ? 'No auction yet' : b.win ? `${b.win.robot.name} ${b.phase < 3 ? 'is ahead for' : 'won'} task #${b.task.id.split('-')[1]}` : `Nobody could take task #${b.task.id.split('-')[1]}`}</h2>
+    ${b && html`<p className="text-soft mt-1">${taskLabel(b.task)}. ${near ? 'Cost is metres to the pickup, and nothing else.' : 'Cost is estimated seconds, and the lowest total wins.'}</p>
+    <div className="mt-4 grid gap-4">${b.evals.map(e => { const win = e === b.win; return html`<div key=${e.robot.i}>
+      <div className="flex items-baseline gap-2 flex-wrap"><span className="self-center"><${Swatch} i=${e.robot.i} /></span><b>${e.robot.name}</b>${win && html`<span className="text-[14px] font-semibold text-beam">lowest cost</span>`}<span className="ml-auto text-[20px] font-bold tabular-nums">${e.ok ? e.cost.toFixed(0) + (near ? ' m' : ' s') : 'no bid'}</span></div>
+      ${e.ok ? html`<div className="flex h-7 rounded-sm overflow-hidden bg-sunk mt-1">${near ? html`<span style=${{ width: e.cost / max * 100 + '%', background: '#1264b8' }}></span>` : SEG.map(([k, , c]) => e[k] > .3 && html`<span key=${k} className="grid place-items-center text-white text-[13px] font-semibold tabular-nums overflow-hidden" style=${{ width: e[k] / max * 100 + '%', background: c }}>${e[k] / max > .07 ? e[k].toFixed(0) : ''}</span>`)}</div>
+      <p className="text-soft text-[14px] mt-1">${near ? html`Would finish with <b className=${e.end < 0 ? 'text-offline' : 'text-ink'}>${e.end < 0 ? 'an empty battery on the way' : e.end.toFixed(0) + '% battery'}</b>, but this policy never checks` : html`${SEG.filter(([k]) => e[k] > .3).map(([k, n]) => `${e[k].toFixed(0)} s ${n}`).join(' + ')}. Ends at ${e.end.toFixed(0)}% battery`}</p>` : html`<p className="text-offline text-[14px] mt-1">${e.why[0].toUpperCase() + e.why.slice(1)}</p>`}
+    </div>`; })}</div>`}</section>`;
+}
+
+function Log({ sim }) {
+  const [f, setF] = useState('all'), box = useRef(), stick = useRef(true), rows = sim.logs.filter(l => f === 'all' || l.group === f);
+  useEffect(() => { if (stick.current && box.current) box.current.scrollTop = box.current.scrollHeight; });
+  return html`<section className="bg-[#10181e] text-[#dfe6ea] rounded-lg flex flex-col overflow-hidden" aria-label="Topic log">
+    <div className="flex flex-wrap items-center gap-2 p-3"><h2 className="text-[18px] font-bold mr-auto text-white">Topic log, simulated</h2><div className="flex rounded-md overflow-hidden">${[['all', 'All'], ['task', 'Tasks'], ['fleet', 'Fleet'], ['traffic', 'Traffic']].map(([k, n]) => html`<button key=${k} aria-pressed=${f === k} onClick=${() => setF(k)} className=${'glass rounded-none bg-[#263038] ' + (f === k ? 'glass-on' : '')}>${n}</button>`)}</div></div>
+    <div ref=${box} tabIndex="0" onScroll=${e => { const b = e.currentTarget; stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 30; }} className="mono text-[13px] leading-[1.5] px-3 pb-3 h-[380px] overflow-y-auto">
+      ${!rows.length && html`<p>Nothing on these topics yet.</p>`}
+      ${rows.map(l => html`<div key=${l.id} className="py-1.5 border-t border-white/10 [overflow-wrap:anywhere]"><span className="text-[#8d9aa3]">[${l.t.toFixed(1)}] </span><span className=${l.group === 'task' ? 'text-[#ffab7d]' : l.group === 'fleet' ? 'text-[#8fc0f2]' : 'text-[#f2d16b]'}>${l.topic}</span> <span className="text-[#8d9aa3]">${l.type}</span><br/>${l.msg}</div>`)}
+    </div></section>`;
+}
+
+function Challenge({ sim, start, retry, act }) {
+  const c = sim.challenge, [hint, setHint] = useState(0), done = c.done || 0;
+  const HINTS = ['Read the auction panel after the first bid. What is the cost actually measuring?', 'Two problems are stacked here: the policy ignores battery and queue, and one healthy robot is not accepting work.', 'Return robot_3 to service, switch to DefaultFastest, then start. If orders have already piled up on one robot, press Re-bid queue.'];
+  const tone = c.status === 'won' ? 'bg-[#1b7a3d]' : c.status === 'lost' ? 'bg-[#a51d18]' : 'bg-[#b8420c]';
+  return html`<section className=${'text-white rounded-lg p-4 sm:p-5 ' + tone} aria-live="polite">
+    <div className="flex flex-wrap gap-x-8 gap-y-4 items-start"><div className="flex-1 basis-[340px]">
+      <h2 className="text-[26px] font-bold leading-tight">${{ ready: 'Challenge: the shift-start pile-up', running: 'Clear the dock', won: 'Dock cleared', lost: 'Shift failed' }[c.status]}</h2>
+      <p className="mt-1.5 max-w-[68ch]">${c.status === 'won' ? `All ${c.need} orders delivered in ${c.t.toFixed(0)} s. The lowest any robot went was ${Math.min(...sim.robots.map(r => r.low)).toFixed(0)}%. The robot closest to the work was the wrong one, and the cost function had to say so.` : c.status === 'lost' ? c.why : 'Five orders are waiting at Dock A. The dispatcher hands every one to robot_1 because it is parked right there, with 17% battery. Fix the fleet settings so all five reach Packing B in 110 seconds and no robot runs flat. Set things up, then start. Controls stay live during the run.'}</p>
+      ${hint > 0 && c.status !== 'won' && html`<ol className="mt-3 pl-5 list-decimal max-w-[68ch]">${HINTS.slice(0, hint).map((h, i) => html`<li key=${i}>${h}</li>`)}</ol>`}</div>
+      <div className="flex gap-6"><div><b className="block text-[34px] leading-none tabular-nums">${done}/${c.need}</b>delivered</div><div><b className="block text-[34px] leading-none tabular-nums">${Math.max(0, c.limit - c.t).toFixed(0)} s</b>left</div></div>
+      <div className="flex flex-wrap gap-2 w-full">
+        ${c.status === 'ready' && html`<button className="btn bg-white !text-[#16202a] border-white" onClick=${start}><${Icon} n="Play" />Start the shift</button>`}
+        ${c.status !== 'ready' && html`<button className="btn bg-white !text-[#16202a] border-white" onClick=${retry}><${Icon} n="RotateCcw" />Reset challenge</button>`}
+        ${c.status !== 'won' && hint < 3 && html`<button className="btn !bg-transparent !text-white border-white/60" onClick=${() => setHint(hint + 1)}><${Icon} n="Lightbulb" />${hint ? 'Next hint' : 'Hint'}</button>`}
+      </div></div></section>`;
+}
+
+function App() {
+  const saved = (window.claude && window.claude.hot && window.claude.hot.data) || {};
+  const simRef = useRef(); if (!simRef.current) simRef.current = new Sim(saved.kind || 'sandbox', saved.settings);
+  const ui = useRef({ az: -.3, pol: .78, zoom: 1, hover: null }).current, [, bump] = useState(0), tick = () => bump(n => n + 1), act = f => { f(); tick(); };
+  const [speed, setSpeed] = useState(1), [paused, setPaused] = useState(still), [view, setView] = useState('cam'), [placing, setPlacing] = useState(false), [follow, setFollow] = useState(null);
+  const load = k => { simRef.current = new Sim(k); setFollow(null); setPlacing(false); ui.zoom = 1; if (k === 'challenge') setPaused(false); tick(); };
+  useEffect(() => { try { window.claude.hot.snapshot(() => { const s = simRef.current; return { kind: s.kind, settings: s.kind === 'sandbox' ? { policy: s.policy, threshold: s.threshold, weight: s.weight } : {} }; }); } catch (e) {} }, []);
+  const sim = simRef.current, ch = sim.kind === 'challenge';
+  return html`<div>
+    <header className="bg-steel text-white"><div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center gap-x-6 gap-y-3">
+      <div className="mr-auto"><h1 className="text-[32px] font-bold leading-[1.05]">Fleet dispatch simulator</h1><p className="mt-1 text-white/90">Module 1: fleet architecture and task dispatching</p></div>
+      <div className="flex rounded-md overflow-hidden" role="group" aria-label="Mode">${[['sandbox', 'Sandbox', 'FlaskConical'], ['challenge', 'Challenge', 'Trophy']].map(([k, n, ic]) => html`<button key=${k} aria-pressed=${sim.kind === k} onClick=${() => sim.kind !== k && load(k)} className=${'glass rounded-none text-[15px] ' + (sim.kind === k ? 'glass-on' : 'bg-[#0c3560]')}><${Icon} n=${ic} />${n}</button>`)}</div>
+    </div></header>
+    <main className="max-w-[1400px] mx-auto px-4 sm:px-6 py-4 sm:py-5 grid grid-cols-1 gap-4">
+      ${ch && html`<${Challenge} key=${'c'} sim=${sim} act=${act} start=${() => act(() => { sim.challenge.status = 'running'; setPaused(false); })} retry=${() => load('challenge')} />`}
+      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_370px] gap-4">
+        <${Stage} ...${{ simRef, ui, speed, setSpeed, paused, setPaused, view, setView, placing, setPlacing, follow, setFollow, tick, reset: () => load(sim.kind) }} />
+        <${Dispatcher} sim=${sim} act=${act} /></div>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">${sim.robots.map(r => html`<${RobotCard} key=${r.i} ...${{ r, sim, act, follow, setFollow: f => { setFollow(f); if (f != null && view === 'map') setView('cam'); } }} />`)}</div>
+      <${Architecture} sim=${sim} />
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start"><${Bids} sim=${sim} /><${Log} sim=${sim} /></div>
+      <p className="text-soft text-[15px] max-w-[90ch] pb-6">What is simplified: batteries drain and charge far faster than real ones, the auction is slowed so you can follow it, the cost formula is a teaching version of the Open-RMF one, and robots resolve conflicts cell by cell instead of negotiating whole trajectories.</p>
+    </main></div>`;
+}
+const el = document.getElementById('root'); el.innerHTML = '';
+ReactDOM.createRoot(el).render(html`<${App} />`);
+}
+</script>
+<script>if (!window.React || !window.htm || !window.LucideReact) { const b = document.getElementById('boot'); if (b) b.textContent = 'The page could not load its libraries. Check your connection and reload.'; }</script>
+</body>
+</html>
